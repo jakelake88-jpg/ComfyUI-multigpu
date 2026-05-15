@@ -63,6 +63,10 @@ if __name__ == "__main__":
         os.environ['HIP_VISIBLE_DEVICES'] = str(args.cuda_device)
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = str(args.cuda_device)
         logging.info("Set cuda device to: {}".format(args.cuda_device))
+        if getattr(args, 'multi_gpu', False) or getattr(args, 'gpu_devices', None) is not None:
+            logging.warning("--cuda-device restricts CUDA to a single GPU and is incompatible with --multi-gpu/--gpu-devices. Multi-GPU will be disabled.")
+            args.multi_gpu = False
+            args.gpu_devices = None
 
     if args.oneapi_device_selector is not None:
         os.environ['ONEAPI_DEVICE_SELECTOR'] = args.oneapi_device_selector
@@ -281,7 +285,13 @@ def _collect_output_absolute_paths(history_result: dict) -> list[str]:
     return paths
 
 
-def prompt_worker(q, server_instance):
+def prompt_worker(q, server_instance, device_id=None):
+    if device_id is not None:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.set_device(device_id)
+            logging.info(f"Multi-GPU worker started on GPU {device_id} ({torch.cuda.get_device_name(device_id)})")
+
     current_time: float = 0.0
     cache_ram = args.cache_ram
     if cache_ram < 0:
@@ -447,6 +457,50 @@ def setup_database():
         logging.error(f"Failed to initialize database. Please ensure you have installed the latest requirements. If the error persists, please report this as in future the database will be required: {e}")
 
 
+def _get_multi_gpu_device_ids():
+    """Return list of device IDs for multi-GPU mode, or None if single-worker mode."""
+    if not (getattr(args, 'multi_gpu', False) or getattr(args, 'gpu_devices', None) is not None):
+        return None
+    import torch
+    if not torch.cuda.is_available():
+        logging.warning("Multi-GPU requested but CUDA is not available. Falling back to single worker.")
+        return None
+    total = torch.cuda.device_count()
+    if args.gpu_devices is not None:
+        try:
+            device_ids = [int(d.strip()) for d in args.gpu_devices.split(',')]
+        except ValueError:
+            logging.error(f"Invalid --gpu-devices value '{args.gpu_devices}'. Expected comma-separated integers (e.g. '0,1,2'). Falling back to single worker.")
+            return None
+        invalid = [d for d in device_ids if d < 0 or d >= total]
+        if invalid:
+            logging.error(f"Invalid GPU device IDs {invalid}. Available devices: 0-{total - 1}. Falling back to single worker.")
+            return None
+    else:
+        device_ids = list(range(total))
+    if len(device_ids) < 2:
+        logging.warning(f"Multi-GPU mode: only {len(device_ids)} GPU(s) visible. Using single worker.")
+        return None
+    return device_ids
+
+
+def _spawn_prompt_workers(prompt_server):
+    """Spawn one prompt worker thread per GPU in multi-GPU mode, or a single worker otherwise."""
+    device_ids = _get_multi_gpu_device_ids()
+    if device_ids:
+        for device_id in device_ids:
+            threading.Thread(
+                target=prompt_worker,
+                daemon=True,
+                args=(prompt_server.prompt_queue, prompt_server),
+                kwargs={"device_id": device_id},
+                name=f"prompt_worker_gpu{device_id}",
+            ).start()
+        logging.info(f"Multi-GPU: {len(device_ids)} workers started on GPU(s) {device_ids}")
+    else:
+        threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server,)).start()
+
+
 def start_comfyui(asyncio_loop=None):
     """
     Starts the ComfyUI server using the provided asyncio event loop or creates a new one.
@@ -486,7 +540,7 @@ def start_comfyui(asyncio_loop=None):
     prompt_server.add_routes()
     hijack_progress(prompt_server)
 
-    threading.Thread(target=prompt_worker, daemon=True, args=(prompt_server.prompt_queue, prompt_server,)).start()
+    _spawn_prompt_workers(prompt_server)
 
     if args.quick_test_for_ci:
         exit(0)
